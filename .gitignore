@@ -1,0 +1,8 @@
+# Database is created when the program runs
+library.db
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
+.DS_Store
