@@ -8,6 +8,12 @@ from datetime import datetime, timedelta
 DB = "library.db"
 JSON_DB = "library.json"
 
+# Business rules (Refactoring 2: named constants instead of magic numbers)
+MAX_LOANS = 3          # a member can have at most 3 unreturned loans
+LOAN_DAYS = 14         # normal borrowing period
+FINE_PER_DAY = 1       # fine for each full day late
+ACTIVE_STATUS = "ACTIVE"
+
 
 # ---------------------------------------------------------------------------
 # MR-02: Repository Pattern. Business logic depends on this interface only,
@@ -229,83 +235,95 @@ class JSONRepository(LibraryRepository):
 
 
 # ---------------------------------------------------------------------------
-# Business logic: no SQL here any more, only calls to the repository.
+# Business logic: no SQL and no printing. Each function returns its result
+# and main() decides how to show it (Refactoring 3).
 # ---------------------------------------------------------------------------
 def search_books(repo, text):
-    rows = repo.search_books(text)
-    for row in rows:
-        # MR-01: available copies are derived from active loans
-        available = row[3] - repo.count_book_loans(row[0])
-        print(row[0], row[1], "-", row[2],
-              "Available copies:", available, "of", row[3])
-    return rows
+    """Return a list of (id, title, author, available_copies, total_copies)."""
+    results = []
+    for book_id, title, author, total in repo.search_books(text):
+        available = total - repo.count_book_loans(book_id)
+        results.append((book_id, title, author, available, total))
+    return results
+
+
+# Refactoring 1: borrow() split into small checks, one rule each
+def check_member(repo, member_id):
+    member = repo.get_member(member_id)
+    if not member:
+        return "Member not found"
+    if member[1] != ACTIVE_STATUS:
+        return "Member is not active"
+    return None
+
+
+def check_book_available(repo, book_id):
+    book = repo.get_book(book_id)
+    if not book:
+        return "Book not found"
+    if repo.count_book_loans(book_id) >= book[3]:
+        return "Book is unavailable"
+    return None
+
+
+def check_loan_limit(repo, member_id):
+    if repo.count_member_loans(member_id) >= MAX_LOANS:
+        return "Borrowing limit reached"
+    return None
+
+
+def create_loan(repo, member_id, book_id):
+    today = datetime.now()
+    due = today + timedelta(days=LOAN_DAYS)
+    repo.create_loan(member_id, book_id, today.isoformat(), due.isoformat())
+    return due
 
 
 def borrow(repo, member_id, book_id):
-    member = repo.get_member(member_id)
+    """Return (success, message)."""
+    error = (check_member(repo, member_id)
+             or check_book_available(repo, book_id)
+             or check_loan_limit(repo, member_id))
+    if error:
+        return False, error
+    due = create_loan(repo, member_id, book_id)
+    return True, "Book borrowed. Due: " + str(due.date())
 
-    if not member:
-        print("Member not found")
-        return False
 
-    if member[1] != "ACTIVE":
-        print("Member is not active")
-        return False
-
-    book = repo.get_book(book_id)
-
-    if not book:
-        print("Book not found")
-        return False
-
-    # MR-01: unavailable only when every copy is on loan
-    if repo.count_book_loans(book_id) >= book[3]:
-        print("Book is unavailable")
-        return False
-
-    if repo.count_member_loans(member_id) >= 3:
-        print("Borrowing limit reached")
-        return False
-
-    today = datetime.now()
-    due = today + timedelta(days=14)
-
-    repo.create_loan(member_id, book_id, today.isoformat(), due.isoformat())
-
-    print("Book borrowed. Due:", due.date())
-
-    return True
+def calculate_fine(due, today):
+    days_late = (today - due).days
+    return days_late * FINE_PER_DAY if days_late > 0 else 0
 
 
 def return_book(repo, member_id, book_id):
+    """Return (success, message)."""
     loan = repo.get_active_loan(member_id, book_id)
-
     if not loan:
-        print("Active loan not found")
-        return False
+        return False, "Active loan not found"
 
-    loan_id = loan[0]
-    due = datetime.fromisoformat(loan[1])
-    today = datetime.now()
-
-    late = (today - due).days
-    fine = late if late > 0 else 0
-
-    # MR-01: no "available" flag to reset; closing the loan frees the copy
+    loan_id, due_date = loan
+    fine = calculate_fine(datetime.fromisoformat(due_date), datetime.now())
     repo.close_loan(loan_id)
 
-    print("Book returned")
-
+    message = "Book returned"
     if fine:
-        print("Fine:", fine)
-
-    return True
+        message += "\nFine: " + str(fine)
+    return True, message
 
 
 def create_repository(backend):
     if backend == "json":
         return JSONRepository()
     return SQLiteRepository()
+
+
+# ---------------------------------------------------------------------------
+# Presentation: the only place that reads input or prints.
+# ---------------------------------------------------------------------------
+def print_search_results(results):
+    for book_id, title, author, available, total in results:
+        print(book_id, title, "-", author,
+              "Available copies:", available, "of", total)
 
 
 def main():
@@ -325,17 +343,19 @@ def main():
 
         if choice == "1":
             text = input("Search: ")
-            search_books(repo, text)
+            print_search_results(search_books(repo, text))
 
         elif choice == "2":
             member = input("Member ID: ")
             book = int(input("Book ID: "))
-            borrow(repo, member, book)
+            ok, message = borrow(repo, member, book)
+            print(message)
 
         elif choice == "3":
             member = input("Member ID: ")
             book = int(input("Book ID: "))
-            return_book(repo, member, book)
+            ok, message = return_book(repo, member, book)
+            print(message)
 
         elif choice == "4":
             repo.close()

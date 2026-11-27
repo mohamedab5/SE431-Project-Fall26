@@ -1,14 +1,15 @@
-"""Tests for MR-01 (multiple copies) and MR-02 (replaceable database).
-Every test runs against BOTH repositories, so the business behaviour
-must be identical whichever database is used.
+"""Tests for the library system (MR-01, MR-02 and the Phase 3 refactoring).
+Every rule is tested against BOTH repositories (SQLite and JSON).
 Run with:  python -m unittest test_library.py -v
 """
 import io
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+from unittest import mock
 
 import library
 
@@ -23,59 +24,52 @@ class RepositoryContract:
     def tearDown(self):
         self.repo.close()
 
-    def run_quiet(self, func, *args):
-        out = io.StringIO()
-        with redirect_stdout(out):
-            result = func(self.repo, *args)
-        return result, out.getvalue()
-
     # MR-01 -----------------------------------------------------------------
     def test_two_members_can_borrow_a_book_with_two_copies(self):
-        self.assertTrue(self.run_quiet(library.borrow, "S1", 1)[0])
-        self.assertTrue(self.run_quiet(library.borrow, "S2", 1)[0])
+        self.assertTrue(library.borrow(self.repo, "S1", 1)[0])
+        self.assertTrue(library.borrow(self.repo, "S2", 1)[0])
 
     def test_book_unavailable_when_all_copies_are_out(self):
-        self.run_quiet(library.borrow, "S1", 2)          # only 1 copy
-        ok, out = self.run_quiet(library.borrow, "S2", 2)
-        self.assertFalse(ok)
-        self.assertIn("Book is unavailable", out)
+        library.borrow(self.repo, "S1", 2)                 # only 1 copy
+        self.assertEqual(library.borrow(self.repo, "S2", 2),
+                         (False, "Book is unavailable"))
 
     def test_return_frees_a_copy(self):
-        self.run_quiet(library.borrow, "S1", 2)
-        self.run_quiet(library.return_book, "S1", 2)
-        self.assertTrue(self.run_quiet(library.borrow, "S2", 2)[0])
+        library.borrow(self.repo, "S1", 2)
+        library.return_book(self.repo, "S1", 2)
+        self.assertTrue(library.borrow(self.repo, "S2", 2)[0])
 
     def test_search_shows_available_copies(self):
-        self.run_quiet(library.borrow, "S1", 1)
-        _, out = self.run_quiet(library.search_books, "Clean")
-        self.assertIn("Available copies: 1 of 2", out)
+        library.borrow(self.repo, "S1", 1)
+        self.assertEqual(library.search_books(self.repo, "Clean"),
+                         [(1, "Clean Code", "Robert Martin", 1, 2)])
 
-    # Original rules must still hold (behaviour unchanged) -------------------
+    # Original rules must still hold ------------------------------------------
     def test_borrowing_limit_of_three(self):
         for book in (1, 2, 3):
-            self.run_quiet(library.borrow, "S1", book)
-        ok, out = self.run_quiet(library.borrow, "S1", 3)
-        self.assertFalse(ok)
-        self.assertIn("Borrowing limit reached", out)
+            library.borrow(self.repo, "S1", book)
+        self.assertEqual(library.borrow(self.repo, "S1", 3),
+                         (False, "Borrowing limit reached"))
 
     def test_unknown_member_and_book(self):
-        self.assertIn("Member not found", self.run_quiet(library.borrow, "X9", 1)[1])
-        self.assertIn("Book not found", self.run_quiet(library.borrow, "S1", 99)[1])
+        self.assertEqual(library.borrow(self.repo, "X9", 1), (False, "Member not found"))
+        self.assertEqual(library.borrow(self.repo, "S1", 99), (False, "Book not found"))
 
     def test_due_date_is_14_days(self):
-        _, out = self.run_quiet(library.borrow, "S1", 1)
-        self.assertIn(str((datetime.now() + timedelta(days=14)).date()), out)
+        due = (datetime.now() + timedelta(days=14)).date()
+        self.assertEqual(library.borrow(self.repo, "S1", 1),
+                         (True, "Book borrowed. Due: " + str(due)))
 
-    def test_late_return_prints_fine(self):
+    def test_late_return_gives_fine(self):
         past = datetime.now() - timedelta(days=17)
         self.repo.create_loan("S1", 3, past.isoformat(),
                               (past + timedelta(days=14)).isoformat())
-        _, out = self.run_quiet(library.return_book, "S1", 3)
-        self.assertIn("Fine: 3", out)
+        self.assertEqual(library.return_book(self.repo, "S1", 3),
+                         (True, "Book returned\nFine: 3"))
 
     def test_return_without_loan(self):
-        self.assertIn("Active loan not found",
-                      self.run_quiet(library.return_book, "S1", 1)[1])
+        self.assertEqual(library.return_book(self.repo, "S1", 1),
+                         (False, "Active loan not found"))
 
 
 class SQLiteRepositoryTest(RepositoryContract, unittest.TestCase):
@@ -98,30 +92,57 @@ class JSONRepositoryTest(RepositoryContract, unittest.TestCase):
         return library.JSONRepository(os.path.join(self.tmp, "t.json"))
 
     def test_data_persists_after_reopening(self):
-        self.run_quiet(library.borrow, "S1", 1)
+        library.borrow(self.repo, "S1", 1)
         reopened = library.JSONRepository(self.repo.path)
         self.assertEqual(reopened.count_book_loans(1), 1)
 
 
-class SameBehaviourTest(unittest.TestCase):
-    """MR-02: the same session must print the same thing on both databases."""
+class RefactoredHelpersTest(unittest.TestCase):
+    """Phase 3: the extracted functions can now be tested on their own."""
 
-    def session(self, repo):
-        out = io.StringIO()
-        with redirect_stdout(out):
-            library.borrow(repo, "S1", 2)
-            library.borrow(repo, "S2", 2)
-            library.search_books(repo, "Martin")
-            library.return_book(repo, "S1", 2)
-            library.borrow(repo, "S2", 2)
-        repo.close()
-        return out.getvalue()
+    def test_calculate_fine(self):
+        due = datetime(2026, 11, 1)
+        self.assertEqual(library.calculate_fine(due, datetime(2026, 11, 4)), 3)
+        self.assertEqual(library.calculate_fine(due, datetime(2026, 10, 30)), 0)
 
-    def test_identical_output(self):
+    def test_constants_hold_the_original_rules(self):
+        self.assertEqual((library.MAX_LOANS, library.LOAN_DAYS, library.FINE_PER_DAY),
+                         (3, 14, 1))
+
+
+class SameScreenOutputTest(unittest.TestCase):
+    """The menu must print the same text on both databases (MR-02)
+    and the same text as before the refactoring (Phase 3)."""
+
+    SESSION = ["2", "S1", "2", "2", "S2", "2", "1", "Martin",
+               "3", "S1", "2", "2", "S2", "2", "4"]
+
+    def run_menu(self, backend):
         tmp = tempfile.mkdtemp()
-        a = self.session(library.SQLiteRepository(os.path.join(tmp, "a.db")))
-        b = self.session(library.JSONRepository(os.path.join(tmp, "b.json")))
-        self.assertEqual(a, b)
+
+        def temp_repository(name):
+            if name == "json":
+                return library.JSONRepository(os.path.join(tmp, "x.json"))
+            return library.SQLiteRepository(os.path.join(tmp, "x.db"))
+
+        out = io.StringIO()
+        with mock.patch.object(library, "create_repository", temp_repository), \
+             mock.patch.object(sys, "argv", ["library.py", backend]), \
+             mock.patch("builtins.input", side_effect=self.SESSION), \
+             redirect_stdout(out):
+            library.main()
+        return out.getvalue().replace("Database: " + backend, "")
+
+    def test_same_output_on_both_databases(self):
+        self.assertEqual(self.run_menu("sqlite"), self.run_menu("json"))
+
+    def test_expected_messages(self):
+        out = self.run_menu("sqlite")
+        due = str((datetime.now() + timedelta(days=14)).date())
+        self.assertIn("Book borrowed. Due: " + due, out)
+        self.assertIn("Book is unavailable", out)
+        self.assertIn("2 Refactoring - Martin Fowler Available copies: 0 of 1", out)
+        self.assertIn("Book returned", out)
 
 
 if __name__ == "__main__":
