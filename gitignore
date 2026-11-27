@@ -1,0 +1,9 @@
+# Database files are created when the program runs
+library.db
+library.json
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
+.DS_Store
